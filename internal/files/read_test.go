@@ -3,6 +3,7 @@ package files
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -114,5 +115,37 @@ func TestChunkSplitsOversizedDoc(t *testing.T) {
 func TestChunkEmptyDocs(t *testing.T) {
 	if chunks := Chunk(nil, 1000); chunks != nil {
 		t.Errorf("Chunk(nil) = %v, want nil", chunks)
+	}
+}
+
+func TestChunkByteBoundaries(t *testing.T) {
+	for _, doc := range []Document{
+		{Path: "ab"},
+		{Path: "long/path/é", Content: strings.Repeat("猫", 30)},
+		{Path: "a", Content: strings.Repeat("x", 53)},
+	} {
+		body := "// file: " + doc.Path + "\n" + doc.Content + "\n"
+		for tokens := 1; tokens <= 32; tokens++ {
+			chunks := Chunk([]Document{doc}, tokens)
+			if strings.Join(chunks, "") != body {
+				t.Fatalf("path %q, budget %d: content changed", doc.Path, tokens)
+			}
+			for i, chunk := range chunks {
+				want := min(4*tokens, len(body)-i*4*tokens)
+				if len(chunk) != want || len(chunk) == 0 {
+					t.Fatalf("path %q, budget %d: chunk %d has %d bytes, want %d", doc.Path, tokens, i, len(chunk), want)
+				}
+			}
+		}
+	}
+}
+
+func TestChunkDoesNotPackAroundOversizedDoc(t *testing.T) {
+	small := Document{Path: "s"}
+	big := Document{Path: "b", Content: strings.Repeat("x", 22)}
+	got := Chunk([]Document{small, big, small, small}, 8)
+	want := []string{"// file: s\n\n", "// file: b\n" + strings.Repeat("x", 21), "x\n", "// file: s\n\n// file: s\n\n"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

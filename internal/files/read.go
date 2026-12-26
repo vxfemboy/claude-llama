@@ -91,25 +91,37 @@ func Chunk(docs []Document, maxTokens int) []string {
 		}
 	}
 	for _, d := range docs {
-		body := fmt.Sprintf("// file: %s\n%s\n", d.Path, d.Content)
-		if len(body) <= maxChars {
-			if b.Len()+len(body) > maxChars {
-				flush()
-			}
-			b.WriteString(body)
+		header := "// file: " + d.Path + "\n"
+		size := len(header) + len(d.Content) + 1
+		if b.Len()+size > maxChars {
+			flush()
+		}
+		if size <= maxChars {
+			b.Grow(size)
+			b.WriteString(header)
+			b.WriteString(d.Content)
+			b.WriteByte('\n')
 			continue
 		}
-		flush()
-		// Byte-slice the oversized document. This may split a multibyte UTF-8
-		// rune at a boundary; acceptable for LLM consumption of mostly-ASCII
-		// source files in v1.
-		for start := 0; start < len(body); start += maxChars {
-			end := start + maxChars
-			if end > len(body) {
-				end = len(body)
-			}
-			chunks = append(chunks, body[start:end])
+
+		// Keep byte boundaries, even within UTF-8. Only the first and last
+		// content chunks need to join text from different strings.
+		for len(header) > maxChars {
+			chunks = append(chunks, header[:maxChars])
+			header = header[maxChars:]
 		}
+		n := maxChars - len(header)
+		if n > len(d.Content) {
+			chunks = append(chunks, header+d.Content+"\n")
+			continue
+		}
+		chunks = append(chunks, header+d.Content[:n])
+		content := d.Content[n:]
+		for len(content) >= maxChars {
+			chunks = append(chunks, content[:maxChars])
+			content = content[maxChars:]
+		}
+		chunks = append(chunks, content+"\n")
 	}
 	flush()
 	return chunks
