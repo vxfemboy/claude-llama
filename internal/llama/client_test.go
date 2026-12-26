@@ -3,11 +3,13 @@ package llama
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -104,4 +106,37 @@ func TestCompleteTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "timeout") {
 		t.Errorf("expected 'timeout' message, got %v", err)
 	}
+}
+
+type failingTransport struct {
+	calls int
+}
+
+func (f *failingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.calls++
+	_ = req.Body.Close()
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestCompleteStopsRetryOnCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("http://localhost", "test-model", 0)
+		transport := &failingTransport{}
+		c.httpClient.Transport = transport
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		time.AfterFunc(100*time.Millisecond, cancel)
+
+		start := time.Now()
+		_, err := c.Complete(ctx, "", "hi")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+			t.Errorf("returned after %v, want 100ms", elapsed)
+		}
+		if transport.calls != 1 {
+			t.Errorf("got %d attempts, want 1", transport.calls)
+		}
+	})
 }

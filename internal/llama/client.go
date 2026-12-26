@@ -103,9 +103,12 @@ func (c *Client) doWithRetry(req *http.Request, buf []byte) (*http.Response, err
 	if err == nil {
 		return resp, nil
 	}
-	// Sleep proportional to how harsh the failure was; cap small so we don't
-	// blow past the caller's timeout budget.
-	time.Sleep(2 * time.Second)
+	// Give the server time to recover only while the caller is still waiting.
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(2 * time.Second):
+	}
 	req2, rerr := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), bytes.NewReader(buf))
 	if rerr != nil {
 		return nil, err
