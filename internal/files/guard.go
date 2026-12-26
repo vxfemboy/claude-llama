@@ -3,6 +3,9 @@ package files
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,24 +68,62 @@ func (g *Guard) ReadAll(paths []string) ([]Document, error) {
 		if err := g.check(f); err != nil {
 			return nil, err
 		}
-		b, err := os.ReadFile(f)
+		file, err := os.Open(f)
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", f, err)
 		}
-		if isBinary(b) {
+		content, binary, err := readText(file)
+		_ = file.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read %q: %w", f, err)
+		}
+		if binary {
 			fmt.Fprintf(os.Stderr, "claude-llama: skipping binary file %q\n", f)
 			continue
 		}
-		docs = append(docs, Document{Path: f, Content: string(b)})
+		docs = append(docs, Document{Path: f, Content: content})
 	}
 	return docs, nil
 }
 
+const binaryWindow = 512
+
+// readText reads only the classification window until the file passes the binary check.
+func readText(f fs.File) (content string, binary bool, err error) {
+	prefix, err := io.ReadAll(io.LimitReader(f, binaryWindow))
+	if err != nil {
+		return "", false, err
+	}
+	if isBinary(prefix) {
+		return "", true, nil
+	}
+	if len(prefix) < binaryWindow {
+		return string(prefix), false, nil
+	}
+
+	var text strings.Builder
+	scratch := prefix
+	if info, err := f.Stat(); err == nil {
+		if size := info.Size(); size >= binaryWindow && size <= math.MaxInt {
+			text.Grow(int(size))
+			if remaining := int(size) - len(prefix); remaining > len(scratch) {
+				scratch = make([]byte, min(remaining, 32<<10))
+			}
+		}
+	}
+	text.Write(prefix)
+	// Hide File.WriteTo so CopyBuffer uses our scratch space even for small files.
+	if _, err := io.CopyBuffer(&text, struct{ io.Reader }{f}, scratch); err != nil {
+		return "", false, err
+	}
+	if text.Cap()/2 > text.Len() {
+		// Avoid retaining a large allocation if the file shrank after Stat.
+		return strings.Clone(text.String()), false, nil
+	}
+	return text.String(), false, nil
+}
+
 // isBinary reports whether b looks binary (contains a NUL byte in the first 512 bytes).
 func isBinary(b []byte) bool {
-	n := len(b)
-	if n > 512 {
-		n = 512
-	}
-	return bytes.IndexByte(b[:n], 0) >= 0
+	return bytes.IndexByte(b[:min(len(b), binaryWindow)], 0) >= 0
 }
