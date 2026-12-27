@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -70,29 +71,48 @@ Run any subcommand with --help for its flags.
 `)
 }
 
-func runServe(ctx context.Context) error {
-	cfg := config.Load()
-	// If the user didn't explicitly set LLAMA_MAX_INPUT_TOKENS, try to detect
-	// the model's actual n_ctx via /props and right-size chunks. Without this
-	// the 6000-token default blows past small contexts (e.g. 2048/4096 builds);
-	// with this, big-context builds get to use their full window.
-	if !config.MaxInputTokensExplicit() {
+func newService(ctx context.Context, cfg config.Config, guard *files.Guard) *tools.Service {
+	client := llama.New(cfg.APIURL, cfg.Model, cfg.Timeout)
+	if config.MaxInputTokensExplicit() {
+		return tools.NewService(client, guard, cfg.MaxInputTokens)
+	}
+
+	// Only file-backed calls need /props. Share one probe for the server's
+	// lifetime, but let each caller stop waiting independently.
+	var once sync.Once
+	ready := make(chan struct{})
+	limit := cfg.MaxInputTokens
+	probe := func() {
+		defer close(ready)
 		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
 		props, err := llama.NewHealthClient(cfg.APIURL, 3*time.Second).FetchProps(probeCtx)
-		cancel()
-		if err == nil {
-			if budget := llama.ChunkBudgetFromCtx(props.NCtx); budget > 0 {
-				cfg.MaxInputTokens = budget
-			}
+		if budget := llama.ChunkBudgetFromCtx(props.NCtx); err == nil && budget > 0 {
+			limit = budget
 		}
 	}
-	client := llama.New(cfg.APIURL, cfg.Model, cfg.Timeout)
+	return tools.NewServiceWithBudget(client, guard, func(call context.Context) (int, error) {
+		if err := call.Err(); err != nil {
+			return 0, err
+		}
+		once.Do(func() { go probe() })
+		select {
+		case <-call.Done():
+			return 0, call.Err()
+		case <-ready:
+			return limit, call.Err()
+		}
+	})
+}
+
+func runServe(ctx context.Context) error {
+	cfg := config.Load()
 	guard, err := files.NewGuard(cfg.WorkspaceRoot)
 	if err != nil {
 		return err
 	}
 	recorder := usage.NewRecorder(cfg)
-	svc := tools.NewService(client, guard, cfg.MaxInputTokens)
+	svc := newService(ctx, cfg, guard)
 	server := NewServer(svc, cfg, recorder)
 
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil {

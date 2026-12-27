@@ -18,11 +18,16 @@ const maxChunks = 50
 type Service struct {
 	llm            Completer
 	guard          *files.Guard
-	maxInputTokens int
+	maxInputTokens func(context.Context) (int, error)
 }
 
 func NewService(llm Completer, guard *files.Guard, maxInputTokens int) *Service {
-	return &Service{llm: llm, guard: guard, maxInputTokens: maxInputTokens}
+	return NewServiceWithBudget(llm, guard, func(context.Context) (int, error) { return maxInputTokens, nil })
+}
+
+// NewServiceWithBudget resolves the chunk limit only when there are files to process.
+func NewServiceWithBudget(llm Completer, guard *files.Guard, budget func(context.Context) (int, error)) *Service {
+	return &Service{llm: llm, guard: guard, maxInputTokens: budget}
 }
 
 // mapReduce reads paths, chunks them, applies mapSystem per chunk, then combines
@@ -34,14 +39,18 @@ func (s *Service) mapReduce(ctx context.Context, paths []string, mapSystem, redu
 	if err != nil {
 		return "", 0, err
 	}
+	if len(docs) == 0 {
+		return "", 0, fmt.Errorf("no content found in given paths")
+	}
 	inputBytes := 0
 	for _, d := range docs {
 		inputBytes += len(d.Content)
 	}
-	chunks := files.Chunk(docs, s.maxInputTokens)
-	if len(chunks) == 0 {
-		return "", inputBytes, fmt.Errorf("no content found in given paths")
+	limit, err := s.maxInputTokens(ctx)
+	if err != nil {
+		return "", inputBytes, err
 	}
+	chunks := files.Chunk(docs, limit)
 	if len(chunks) > maxChunks {
 		return "", inputBytes, fmt.Errorf("input too large: %d chunks exceeds limit of %d; narrow the paths", len(chunks), maxChunks)
 	}
