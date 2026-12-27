@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -68,6 +69,86 @@ func TestExpandGlobNoMatchErrors(t *testing.T) {
 	_, err := Expand([]string{filepath.Join(dir, "*.go")})
 	if err == nil {
 		t.Fatal("expected error for glob matching no files, got nil")
+	}
+}
+
+func TestExpandBatchedGlobs(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	for _, name := range []string{"a-1", "a-2", "ab", "猫-1", "sub/entry"} {
+		writeFile(t, path(name), "data")
+	}
+	patterns := []string{path("猫-?"), path("a-[12]"), path("a-1*"), path("su*")}
+	want := []string{path("a-1"), path("a-2"), path("sub/entry"), path("猫-1")}
+	got, err := Expand(patterns)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Expand = %v, %v, want %v", got, err, want)
+	}
+
+	writeFile(t, path("a-3"), "new")
+	got, err = Expand([]string{path("a-?"), path("a-3*")})
+	want = []string{path("a-1"), path("a-2"), path("a-3")}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("second Expand = %v, %v, want %v", got, err, want)
+	}
+
+	got, err = Expand([]string{path("a-*")})
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("single glob = %v, %v, want %v", got, err, want)
+	}
+}
+
+func TestGlobDirectoryRefresh(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "current")
+	pattern := filepath.Join(dir, "a*")
+	var listing globDirectory
+	check := func(name string, stamp int64) {
+		t.Helper()
+		when := time.Unix(stamp, 0)
+		if err := os.Chtimes(dir, when, when); err != nil {
+			t.Fatal(err)
+		}
+		got, err := listing.glob([]string{pattern, pattern})
+		want := []string{filepath.Join(dir, name)}
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("glob = %v, %v, want %v", got, err, want)
+		}
+	}
+
+	writeFile(t, filepath.Join(dir, "a1"), "data")
+	check("a1", 1000000000)
+	if err := os.Rename(filepath.Join(dir, "a1"), filepath.Join(dir, "a2")); err != nil {
+		t.Fatal(err)
+	}
+	check("a2", 1000000100)
+
+	// Replace the directory but keep its timestamp.
+	if err := os.Rename(dir, filepath.Join(base, "old")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "a3"), "data")
+	check("a3", 1000000100)
+
+	for _, other := range []string{filepath.Join(dir, "*"), filepath.Join(base, "old", "a*")} {
+		if _, err := listing.glob([]string{other, pattern}); err != nil || listing.info != nil {
+			t.Fatalf("glob %q should end the batch, got %v, %v", other, listing.info, err)
+		}
+		check("a3", 1000000100)
+	}
+}
+
+func TestExpandBatchedGlobErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "a.txt"), "data")
+	for _, tc := range []struct{ pattern, want string }{
+		{"missing*", "matched no files"},
+		{"missing[", "bad glob"},
+	} {
+		got, err := Expand([]string{filepath.Join(dir, "a*"), filepath.Join(dir, tc.pattern)})
+		if got != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("Expand with %q = %v, %v, want %q", tc.pattern, got, err, tc.want)
+		}
 	}
 }
 

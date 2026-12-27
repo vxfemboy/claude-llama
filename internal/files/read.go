@@ -26,8 +26,9 @@ func Expand(paths []string) ([]string, error) {
 			out = append(out, p)
 		}
 	}
-	for _, p := range paths {
-		matches, err := filepath.Glob(p)
+	var listing globDirectory
+	for i, p := range paths {
+		matches, err := listing.glob(paths[i:])
 		if err != nil {
 			return nil, fmt.Errorf("bad glob %q: %w", p, err)
 		}
@@ -62,6 +63,75 @@ func Expand(paths []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// Keep one sorted directory listing within an Expand call. Only batch
+// neighbouring globs with a literal directory and a filename prefix.
+type globDirectory struct {
+	dir   string
+	info  fs.FileInfo
+	names []string
+}
+
+func (g *globDirectory) glob(paths []string) ([]string, error) {
+	previous := *g
+	*g = globDirectory{} // A fallback breaks the run of neighbouring globs.
+	pattern := paths[0]
+	dir, file := filepath.Split(pattern)
+	n := strings.IndexAny(file, "*?[")
+	if n <= 0 || hasGlobMeta(dir) || filepath.Clean(pattern) != pattern ||
+		(filepath.Separator != '\\' && strings.Contains(pattern, "\\")) {
+		return filepath.Glob(pattern)
+	}
+	if _, err := filepath.Match(pattern, ""); err != nil {
+		return nil, err
+	}
+	sameDir := previous.info != nil && previous.dir == dir
+	if !sameDir {
+		if len(paths) == 1 {
+			return filepath.Glob(pattern)
+		}
+		nextDir, nextFile := filepath.Split(paths[1])
+		if nextDir != dir || !hasGlobMeta(nextFile) {
+			return filepath.Glob(pattern)
+		}
+	}
+	root := filepath.Dir(pattern)
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	if sameDir && previous.info.ModTime().Equal(info.ModTime()) && os.SameFile(previous.info, info) {
+		*g = previous
+	} else {
+		d, err := os.Open(root)
+		if err != nil {
+			return nil, nil // Glob ignores filesystem errors.
+		}
+		g.dir = dir
+		// Record the identity of the opened directory, even if the path changes.
+		g.info, _ = d.Stat()
+		g.names, err = d.Readdirnames(-1)
+		if err != nil {
+			g.info = nil // Use partial results once, as Glob does.
+		}
+		_ = d.Close()
+		sort.Strings(g.names)
+	}
+
+	prefix := file[:n]
+	var matches []string
+	for _, name := range g.names[sort.SearchStrings(g.names, prefix):] {
+		if !strings.HasPrefix(name, prefix) {
+			break
+		}
+		if ok, err := filepath.Match(file, name); err != nil {
+			return nil, err
+		} else if ok {
+			matches = append(matches, filepath.Join(dir, name))
+		}
+	}
+	return matches, nil
 }
 
 // hasGlobMeta reports whether p contains any filepath glob metacharacters.
